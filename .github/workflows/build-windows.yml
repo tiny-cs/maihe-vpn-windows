@@ -25,10 +25,13 @@ jobs:
           pip install pillow
           python scripts/make_icon.py
 
-      - name: Download sing-box (official release)
+      # sing-box 版本钉死在 v1.14.8（2026-12-06 发布，已验证与现有配置兼容）。
+      # 不要改回 releases/latest：1.12–1.14 的破坏性配置变更已让构建炸过两次。
+      # 升级时手动改下面的 tag 再发版。
+      - name: Download sing-box v1.14.8 (pinned)
         shell: pwsh
         run: |
-          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/latest" -Headers @{ "User-Agent" = "maihe-vpn-build" }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v1.14.8" -Headers @{ "User-Agent" = "maihe-vpn-build" }
           $asset = $rel.assets | Where-Object { $_.name -like "sing-box-*-windows-amd64.zip" } | Select-Object -First 1
           if (-not $asset) { throw "sing-box windows-amd64 asset not found in latest release" }
           Write-Host "Downloading $($asset.name)"
