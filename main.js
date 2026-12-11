@@ -9,6 +9,8 @@ const path = require('path');
 const fs = require('fs');
 const { spawn, execFile } = require('child_process');
 const { buildSingBoxConfig } = require('./src/singboxConfig');
+const { parseNodeLink, parseSubscriptionText } = require('./src/nodeParser');
+const net = require('net');
 
 // ---- Sentry 报错监测（远程可见，对标安卓的 Crashlytics） ----
 // 免费 Developer 套餐，每月 5000 条。DSN 是客户端标识（设计上就是公开的），
@@ -180,6 +182,8 @@ const APP_NAME = '麦禾 VPN';
 const CONFIG_FILE = 'sing-box-config.json';
 const QUOTA_FILE = 'quota.json';
 const NODES_FILE = 'nodes.json';
+const SUBSCRIPTIONS_FILE = 'subscriptions.json';
+const UI_STATE_FILE = 'ui-state.json';
 
 // ---- sing-box 二进制位置 ----
 // 优先用项目内 bin/ 目录（随安装包一起打包，见 package.json extraResources），
@@ -588,9 +592,139 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 
+// ---- 节点测速：主进程 TCP 直连探针 ----
+// 渲染层不能直接做 TCP（fetch 是 HTTPS 探测，走错端口还会把失败吞掉），
+// 所以探针放主进程：net.Socket 直连 server:实际端口。
+// 约定（与安卓 v29 一致）：latencyMs -1 = 未测，-2 = 测过但不通，>=0 = 延迟毫秒。
+const PROBE_SINGLE_TIMEOUT_MS = 3000;
+const TEST_ALL_CONCURRENCY = 8;
+const TEST_ALL_TOTAL_CAP_MS = 8000;
+
+function probeNode(node, timeoutMs, sockets) {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    if (sockets) sockets.add(socket);
+    const start = Date.now();
+    let done = false;
+    const finish = (latencyMs) => {
+      if (done) return;
+      done = true;
+      if (sockets) sockets.delete(socket);
+      try { socket.destroy(); } catch (_) { /* 忽略 */ }
+      resolve(latencyMs);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(Date.now() - start));
+    socket.once('timeout', () => finish(-2));
+    socket.once('error', () => finish(-2));
+    socket.once('close', () => finish(-2));
+    try { socket.connect(node.port, node.server); }
+    catch (_) { finish(-2); }
+  });
+}
+
+let currentTestAll = null; // { cancel } | null
+function runTestAll(nodes) {
+  return new Promise((resolve) => {
+    const total = nodes.length;
+    const results = [];
+    const sockets = new Set();
+    const startAt = Date.now();
+    let done = 0;
+    let idx = 0;
+    let finished = false;
+    let capTimer = null;
+    const finish = (cancelled) => {
+      if (finished) return;
+      finished = true;
+      if (capTimer) clearTimeout(capTimer);
+      for (const s of sockets) { try { s.destroy(); } catch (_) { /* 忽略 */ } }
+      sockets.clear();
+      resolve({ results, cancelled });
+    };
+    capTimer = setTimeout(() => finish(false), TEST_ALL_TOTAL_CAP_MS);
+    const sendProgress = (id, latencyMs) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        try { mainWindow.webContents.send('node-test-progress', { done, total, id, latencyMs }); } catch (_) { /* 窗口已关 */ }
+      }
+    };
+    const worker = async () => {
+      while (!finished) {
+        if (Date.now() - startAt >= TEST_ALL_TOTAL_CAP_MS) break;
+        const node = nodes[idx++];
+        if (!node) break;
+        const latencyMs = await probeNode(node, PROBE_SINGLE_TIMEOUT_MS, sockets);
+        if (finished) break;
+        results.push({ id: node.id, latencyMs });
+        done += 1;
+        sendProgress(node.id, latencyMs);
+      }
+    };
+    const workers = [];
+    for (let i = 0; i < Math.min(TEST_ALL_CONCURRENCY, total); i++) workers.push(worker());
+    Promise.all(workers).then(() => finish(false));
+    currentTestAll = { cancel: () => finish(true) };
+  });
+}
+
 // ---- IPC：节点与额度（本地文件持久化） ----
 ipcMain.handle('nodes-load', () => readJsonFile(userDataFile(NODES_FILE), []));
 ipcMain.handle('nodes-save', (_e, nodes) => ({ ok: writeJsonFile(userDataFile(NODES_FILE), Array.isArray(nodes) ? nodes : []) }));
+ipcMain.handle('subscriptions-load', () => readJsonFile(userDataFile(SUBSCRIPTIONS_FILE), []));
+ipcMain.handle('subscriptions-save', (_e, subs) => ({ ok: writeJsonFile(userDataFile(SUBSCRIPTIONS_FILE), Array.isArray(subs) ? subs : []) }));
+ipcMain.handle('ui-state-load', () => readJsonFile(userDataFile(UI_STATE_FILE), { collapsedGroups: [], groupNames: {} }));
+ipcMain.handle('ui-state-save', (_e, state) => ({ ok: writeJsonFile(userDataFile(UI_STATE_FILE), (state && typeof state === 'object') ? state : {}) }));
+// 解析是唯一入口：src/nodeParser.js（渲染层那份已删，见 renderer/app.js）。
+ipcMain.handle('node-parse-link', (_e, link) => {
+  try { return { ok: true, node: parseNodeLink(link) }; }
+  catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+});
+ipcMain.handle('node-parse-subscription', (_e, text) => {
+  try { return { ok: true, nodes: parseSubscriptionText(text) }; }
+  catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+});
+// 订阅拉取放主进程：Node 直接请求，无浏览器 CORS 限制；15 秒超时。
+ipcMain.handle('subscription-fetch', async (_e, url) => {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+    if (!res.ok) return { ok: false, error: 'HTTP ' + res.status };
+    return { ok: true, text: await res.text() };
+  } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+});
+// 单节点测速：主进程 TCP 直连。
+ipcMain.handle('node-test', async (_e, node) => {
+  if (!node || !node.server || !node.port) return { ok: false, error: '节点不完整' };
+  const latencyMs = await probeNode(node, PROBE_SINGLE_TIMEOUT_MS, null);
+  return { ok: true, latencyMs };
+});
+ipcMain.handle('node-test-all-start', async (_e, list) => {
+  if (currentTestAll) return { ok: false, error: '测速进行中' };
+  const nodes = Array.isArray(list) ? list : [];
+  const result = await runTestAll(nodes);
+  currentTestAll = null;
+  return { ok: true, results: result.results, cancelled: result.cancelled };
+});
+ipcMain.handle('node-test-all-cancel', () => {
+  if (currentTestAll) { currentTestAll.cancel(); currentTestAll = null; return { ok: true }; }
+  return { ok: false, error: '没有进行中的测速' };
+});
+// 导出落盘：渲染层生成文本，主进程弹保存框写文件。
+ipcMain.handle('export-save', async (_e, opts) => {
+  const filename = (opts && opts.filename) || 'export.txt';
+  const content = (opts && opts.content) || '';
+  const ext = filename.endsWith('.conf') ? 'conf' : 'yaml';
+  const res = await dialog.showSaveDialog(mainWindow, {
+    title: '导出节点配置',
+    defaultPath: filename,
+    filters: [
+      { name: ext === 'conf' ? 'Quantumult X 配置' : 'Clash 配置', extensions: [ext] },
+      { name: '全部文件', extensions: ['*'] },
+    ],
+  });
+  if (res.canceled || !res.filePath) return { ok: false, cancelled: true };
+  try { fs.writeFileSync(res.filePath, content, 'utf8'); return { ok: true, filePath: res.filePath }; }
+  catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+});
 ipcMain.handle('quota-load', () => readJsonFile(userDataFile(QUOTA_FILE), null));
 ipcMain.handle('quota-save', (_e, quota) => ({ ok: writeJsonFile(userDataFile(QUOTA_FILE), quota || {}) }));
 ipcMain.handle('vpn-status', () => ({
