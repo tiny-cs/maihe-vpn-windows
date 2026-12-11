@@ -1,6 +1,8 @@
 // 麦禾 VPN — Windows 版渲染层（纯前端 JS，不直接访问 Node）
-// 节点解析、额度逻辑在渲染层各有一份小实现（与 src/ 同规则）；
-// 连接/断开、sing-box 启动、持久化都走 preload 暴露的 window.maihe。
+// 节点解析、订阅拉取、测速探针都在主进程（经 preload 的 window.maihe 调 IPC）；
+// 连接/断开、sing-box 启动、持久化也都走 preload。
+// 节点模型：groupId（free 预留 / 订阅 URL / manual-<时间戳>）、alias（改名）、
+// latencyMs（-1 未测 / -2 测过不通 / >=0 延迟毫秒，与安卓 v29 同一约定）。
 'use strict';
 
 const DEFAULT_SERVER = 'cs334-site.pages.dev';
@@ -31,6 +33,8 @@ window.addEventListener('unhandledrejection', (e) => {
 });
 
 let nodes = [];
+let subscriptions = []; // [{ url, host, customName, addedAt, lastRefreshedAt, autoUpdate }]
+let uiState = { collapsedGroups: [], groupNames: {} };
 let currentNodeId = null;
 let vpnState = { state: 'disconnected', node: null, error: '', sessionBytes: { up: 0, down: 0 }, speed: { upBps: 0, downBps: 0 }, connectedMs: 0 };
 let lastUpdate = null;   // 上一次收到的更新状态（连接切换时会重建 vpnState，用它兜底）
@@ -58,94 +62,19 @@ function fmtDuration(ms) {
 function todayKey(d) { const t = d || new Date(); return t.getFullYear() + '-' + String(t.getMonth() + 1).padStart(2, '0') + '-' + String(t.getDate()).padStart(2, '0'); }
 function monthKey(d) { const t = d || new Date(); return t.getFullYear() + '-' + String(t.getMonth() + 1).padStart(2, '0'); }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function fmtGroupTime(ts) {
+  const d = new Date(ts);
+  return String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') + ' ' +
+    String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+function truncateUrl(url) { const u = String(url || ''); return u.length > 24 ? u.slice(0, 24) + '…' : u; }
+function subscriptionHost(url) { try { return new URL(url).host; } catch (_) { return ''; } }
 
-// ---------- 节点解析（与 src/nodeParser.js 同规则） ----------
-function b64urlDecode(s) {
-  // 注意：atob() 返回的是每个字符一个字节的 Latin-1 串，直接 JSON.parse 会把
-  // UTF-8 中文名（如“日本-优化”）解成 æ¥æ¬ 这种乱码。必须先转成字节再按 UTF-8 解码。
-  try {
-    let t = String(s || '').replace(/-/g, '+').replace(/_/g, '/');
-    while (t.length % 4) t += '=';
-    const bin = atob(t);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return new TextDecoder('utf-8').decode(bytes);
-  } catch (_) { return ''; }
-}
-function parseQuery(qs) {
-  const out = {};
-  if (!qs) return out;
-  for (const part of qs.split('&')) {
-    const i = part.indexOf('=');
-    if (i >= 0) { try { out[decodeURIComponent(part.slice(0, i))] = decodeURIComponent(part.slice(i + 1)); } catch (_) { out[part.slice(0, i)] = part.slice(i + 1); } }
-  }
-  return out;
-}
+// ---------- 手动添加表单用的空节点（解析走主进程的 src/nodeParser.js） ----------
 function baseNode(type, name) {
-  return { id: 'n_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8), name: name || '', type, server: '', port: 443, uuid: '', password: '', alterId: 0, security: 'tls', network: 'ws', wsPath: '/', wsHost: '', sni: '', flow: '', method: '', createdAt: Date.now() };
+  return { id: 'n_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8), name: name || '', type, server: '', port: 443, uuid: '', password: '', alterId: 0, security: 'tls', network: 'ws', wsPath: '/', wsHost: '', sni: '', alpn: '', flow: '', method: '', createdAt: Date.now() };
 }
-function parseNodeLink(link) {
-  if (!link || typeof link !== 'string') return null;
-  const t = link.trim();
-  let m;
-  if (t.startsWith('vless://')) {
-    m = /^vless:\/\/([^@]+)@([^:/?#]+)(?::(\d+))?(?:\/)?(?:\?([^#]*))?(?:#(.*))?$/.exec(t);
-    if (!m) return null;
-    const n = baseNode('vless', m[6] ? decodeURIComponent(m[6]) : '');
-    n.uuid = decodeURIComponent(m[1]); n.server = m[2]; n.port = m[3] ? parseInt(m[3], 10) : 443;
-    const q = parseQuery(m[4] || '');
-    n.security = q.security || 'tls'; n.network = q.type || 'ws';
-    n.wsPath = q.path ? decodeURIComponent(q.path) : '/'; n.wsHost = q.host || q.sni || ''; n.sni = q.sni || n.wsHost || n.server; n.flow = q.flow || '';
-    n.name = n.name || (n.server + ':' + n.port);
-    return n.uuid && n.server ? n : null;
-  }
-  if (t.startsWith('vmess://')) {
-    let o; try { o = JSON.parse(b64urlDecode(t.slice('vmess://'.length))); } catch (_) { return null; }
-    if (!o || !o.add || !o.id) return null;
-    const n = baseNode('vmess', o.ps || '');
-    n.uuid = o.id; n.server = o.add; n.port = parseInt(o.port, 10) || 443; n.alterId = parseInt(o.aid, 10) || 0;
-    n.network = o.net || 'ws'; n.security = o.tls === 'tls' ? 'tls' : 'none';
-    n.wsPath = o.path || '/'; n.wsHost = o.host || ''; n.sni = o.sni || o.host || o.add;
-    n.name = n.name || (n.server + ':' + n.port);
-    return n;
-  }
-  if (t.startsWith('trojan://')) {
-    m = /^trojan:\/\/([^@]+)@([^:/?#]+)(?::(\d+))?(?:\/)?(?:\?([^#]*))?(?:#(.*))?$/.exec(t);
-    if (!m) return null;
-    const n = baseNode('trojan', m[5] ? decodeURIComponent(m[5]) : '');
-    n.password = decodeURIComponent(m[1]); n.uuid = n.password; n.server = m[2]; n.port = m[3] ? parseInt(m[3], 10) : 443;
-    const q = parseQuery(m[4] || ''); n.sni = q.sni || n.server; n.security = 'tls';
-    n.name = n.name || (n.server + ':' + n.port);
-    return n.password && n.server ? n : null;
-  }
-  if (t.startsWith('ss://')) {
-    const rest = t.slice('ss://'.length);
-    const hi = rest.indexOf('#');
-    const name = hi >= 0 ? decodeURIComponent(rest.slice(hi + 1)) : '';
-    let body = hi >= 0 ? rest.slice(0, hi) : rest;
-    if (!body.includes('@')) body = b64urlDecode(body);
-    const at = body.lastIndexOf('@');
-    if (at < 0) return null;
-    const ui = b64urlDecode(body.slice(0, at)) || body.slice(0, at);
-    const hp = /^([^:]+)(?::(\d+))?$/.exec(body.slice(at + 1));
-    const colon = ui.indexOf(':');
-    if (colon < 0 || !hp) return null;
-    const n = baseNode('ss', name);
-    n.method = ui.slice(0, colon); n.password = ui.slice(colon + 1); n.uuid = n.password;
-    n.server = hp[1]; n.port = hp[2] ? parseInt(hp[2], 10) : 8388;
-    n.name = n.name || (n.server + ':' + n.port);
-    return n.password && n.server ? n : null;
-  }
-  return null;
-}
-function parseSubscriptionText(text) {
-  if (!text) return [];
-  let body = text.trim();
-  if (!body.includes('://')) { const d = b64urlDecode(body); if (d && d.includes('://')) body = d; }
-  const out = [];
-  for (const line of body.split(/\r?\n/)) { const n = parseNodeLink(line.trim()); if (n) out.push(n); }
-  return out;
-}
+function displayName(n) { return (n.alias && n.alias.trim()) || n.name || (n.server + ':' + n.port); }
 
 // ---------- 额度（本地） ----------
 function normalizeQuota(q) {
@@ -154,11 +83,111 @@ function normalizeQuota(q) {
   if (out.month !== monthKey()) { out.month = monthKey(); out.monthUsed = 0; }
   return out;
 }
+function normalizeUiState(s) {
+  const out = { collapsedGroups: [], groupNames: {} };
+  if (s && Array.isArray(s.collapsedGroups)) out.collapsedGroups = s.collapsedGroups.filter((x) => typeof x === 'string');
+  if (s && s.groupNames && typeof s.groupNames === 'object') out.groupNames = s.groupNames;
+  return out;
+}
 async function saveQuota() { try { await window.maihe.quotaSave(quota); } catch (_) { /* 忽略 */ } }
 function settleSession(bytes) {
   if (!quota) quota = normalizeQuota(null);
   const total = (bytes && (bytes.up + bytes.down)) || 0;
   if (total > 0) { quota.dayUsed += total; quota.monthUsed += total; quota.updatedAt = Date.now(); saveQuota(); renderQuota(); }
+}
+
+// ---------- 持久化 ----------
+async function saveNodes() { try { await window.maihe.nodesSave(nodes); } catch (_) { /* 忽略 */ } }
+async function saveSubscriptions() { try { await window.maihe.subscriptionsSave(subscriptions); } catch (_) { /* 忽略 */ } }
+async function saveUiState() { try { await window.maihe.uiStateSave(uiState); } catch (_) { /* 忽略 */ } }
+
+// ---------- 分组 ----------
+function groupTimestamp(groupId) {
+  if (groupId === 'manual-legacy') return 0;
+  const m = /^manual-(\d+)$/.exec(groupId || '');
+  return m ? parseInt(m[1], 10) : 0;
+}
+function groupTitle(groupId) {
+  const sub = subscriptions.find((s) => s.url === groupId);
+  if (sub) return sub.customName || sub.host || truncateUrl(sub.url);
+  if (groupId === 'manual-legacy') return '手动导入（旧数据）';
+  if (groupId === 'free') return '免费节点';
+  if (uiState.groupNames[groupId]) return uiState.groupNames[groupId];
+  const ts = groupTimestamp(groupId);
+  if (ts) return '手动导入 ' + fmtGroupTime(ts);
+  return '手动导入';
+}
+function orderedGroups() {
+  const ids = [];
+  for (const n of nodes) { if (n.groupId && !ids.includes(n.groupId)) ids.push(n.groupId); }
+  // 订阅组按首次出现顺序（subscriptions.json 的顺序），手动批次按导入时间
+  const subIds = subscriptions.map((s) => s.url).filter((id) => ids.includes(id));
+  const manualIds = ids.filter((id) => !subscriptions.some((s) => s.url === id))
+    .sort((a, b) => groupTimestamp(a) - groupTimestamp(b));
+  return subIds.concat(manualIds);
+}
+function firstNodeInDisplayOrder() {
+  for (const gid of orderedGroups()) {
+    const m = nodes.find((n) => n.groupId === gid);
+    if (m) return m;
+  }
+  return nodes.length ? nodes[0] : null;
+}
+function latencyClass(n) {
+  if (typeof n.latencyMs !== 'number' || n.latencyMs < 0) return 'latency-grey';
+  if (n.latencyMs < 500) return 'latency-green';
+  if (n.latencyMs <= 1000) return 'latency-orange';
+  return 'latency-red';
+}
+function latencyText(n) {
+  if (typeof n.latencyMs === 'number' && n.latencyMs >= 0) return n.latencyMs + ' ms';
+  if (n.latencyMs === -2) return '超时';
+  return '未测速';
+}
+// 只改显示、不改存储顺序：可用按延迟升序在上，未测保持原顺序居中，不通沉底
+function sortNodesForDisplay(members) {
+  const usable = members.filter((n) => typeof n.latencyMs === 'number' && n.latencyMs >= 0)
+    .sort((a, b) => a.latencyMs - b.latencyMs);
+  const untested = members.filter((n) => !(typeof n.latencyMs === 'number') || n.latencyMs === -1);
+  const failed = members.filter((n) => n.latencyMs === -2);
+  return usable.concat(untested, failed);
+}
+
+// ---------- 弹窗（确认 / 输入 / 更多共用一个） ----------
+function showModal(title, bodyHtml) {
+  $('modalTitle').textContent = title;
+  $('modalBody').innerHTML = bodyHtml;
+  const btns = $('modalButtons');
+  btns.innerHTML = '';
+  $('modalOverlay').hidden = false;
+  return btns;
+}
+function closeModal() { $('modalOverlay').hidden = true; }
+function addModalButton(label, primary, onClick) {
+  const b = document.createElement('button');
+  b.className = 'btn ' + (primary ? 'btn-primary' : 'btn-secondary');
+  b.textContent = label;
+  b.addEventListener('click', onClick);
+  $('modalButtons').appendChild(b);
+  return b;
+}
+function showConfirm(message) {
+  return new Promise((resolve) => {
+    showModal('确认', '<div class="modal-text">' + esc(message) + '</div>');
+    addModalButton('取消', false, () => { closeModal(); resolve(false); });
+    addModalButton('确定', true, () => { closeModal(); resolve(true); });
+  });
+}
+function showTextPrompt(title, initialValue, placeholder) {
+  return new Promise((resolve) => {
+    showModal(title, '<input id="modalInput" type="text" placeholder="' + esc(placeholder || '') + '" />');
+    const input = $('modalInput');
+    input.value = initialValue || '';
+    setTimeout(() => input.focus(), 0);
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { const v = input.value; closeModal(); resolve(v); } });
+    addModalButton('取消', false, () => { closeModal(); resolve(null); });
+    addModalButton('确定', true, () => { const v = input.value; closeModal(); resolve(v); });
+  });
 }
 
 // ---------- 渲染 ----------
@@ -194,8 +223,9 @@ function renderStatus() {
   const cur = nodes.find((n) => n.id === currentNodeId) || vpnState.node;
   // vpnState.node 是主进程发来的简版对象，没有延迟；用节点列表里的完整对象取延迟。
   const curFull = (cur && cur.id) ? (nodes.find((n) => n.id === cur.id) || cur) : cur;
-  $('currentNodeName').textContent = cur ? cur.name : '未选择节点';
-  $('currentNodeMeta').textContent = cur ? (cur.type.toUpperCase() + ' · ' + cur.server + ':' + cur.port + (curFull.latencyMs ? ' · ' + curFull.latencyMs + ' ms' : '')) : '请先在下方添加你的节点';
+  $('currentNodeName').textContent = cur ? displayName(cur) : '未选择节点';
+  $('currentNodeMeta').textContent = cur ? (cur.type.toUpperCase() +
+    (curFull.latencyMs >= 0 ? ' · ' + curFull.latencyMs + ' ms' : (curFull.latencyMs === -2 ? ' · 超时' : ''))) : '请先在下方添加你的节点';
   const sp = vpnState.speed || { upBps: 0, downBps: 0 };
   const sb = vpnState.sessionBytes || { up: 0, down: 0 };
   $('speedLine').textContent = vpnState.state === 'connected'
@@ -241,63 +271,239 @@ function renderQuota() {
     : '今日已用 ' + fmtBytes(quota.dayUsed) + ' / 500 MB · 本月已用 ' + fmtBytes(quota.monthUsed) + ' / 10 GB';
   $('proState').textContent = quota.pro ? '当前：Pro（本地占位，未收费）' : '当前：免费版';
 }
+function nodeRowHtml(n) {
+  const cur = n.id === currentNodeId;
+  const cls = 'node-item' + (n.latencyMs === -2 ? ' unavailable' : '');
+  return '<div class="' + cls + '" data-id="' + esc(n.id) + '">'
+    + '<div class="node-info"><strong>' + esc(displayName(n)) + '</strong>'
+    + (cur ? ' <span class="badge">已选中</span>' : '')
+    + '</div><span class="latency ' + latencyClass(n) + '">' + esc(latencyText(n)) + '</span>'
+    + '<button class="btn btn-secondary btn-small" data-act="more" data-id="' + esc(n.id) + '">更多</button></div>';
+}
 function renderNodes() {
   const box = $('nodeList');
+  const refreshBtn = $('btnRefreshSubs');
+  if (refreshBtn) refreshBtn.style.display = subscriptions.length ? '' : 'none';
   if (!nodes.length) { box.innerHTML = '<div class="empty">还没有节点。先粘贴你的 VLESS 链接，或导入订阅。</div>'; return; }
-  box.innerHTML = nodes.map((n) => {
-    const cur = n.id === currentNodeId;
-    return '<div class="node-item"><div class="node-top"><div><strong>' + esc(n.name) + '</strong>' +
-      (cur ? ' <span class="badge">已选中 · 未连接</span>' : '') +
-      '</div><span>' + esc(n.type.toUpperCase()) + '</span></div>' +
-      '<div class="latency">' + esc(n.server) + ':' + esc(n.port) + (n.latencyMs ? ' · ' + n.latencyMs + ' ms' : ' · 未测速') + '</div>' +
-      '<div class="row">' +
-      '<button class="btn btn-secondary" data-act="set" data-id="' + esc(n.id) + '">设为当前</button>' +
-      '<button class="btn btn-secondary" data-act="test" data-id="' + esc(n.id) + '">测速</button>' +
-      '<button class="btn btn-secondary" data-act="del" data-id="' + esc(n.id) + '">删除</button>' +
-      '</div></div>';
-  }).join('');
-  box.querySelectorAll('button[data-act]').forEach((b) => {
-    b.addEventListener('click', () => {
-      const id = b.getAttribute('data-id');
-      const act = b.getAttribute('data-act');
-      if (act === 'set') { currentNodeId = id; renderAll(); }
-      if (act === 'del') { nodes = nodes.filter((n) => n.id !== id); if (currentNodeId === id) currentNodeId = nodes.length ? nodes[0].id : null; saveNodes(); renderAll(); }
-      if (act === 'test') testLatency(id);
+  let html = '';
+  for (const gid of orderedGroups()) {
+    const members = nodes.filter((n) => n.groupId === gid);
+    if (!members.length) continue;
+    const collapsed = uiState.collapsedGroups.includes(gid);
+    const tested = members.filter((n) => typeof n.latencyMs === 'number' && n.latencyMs !== -1);
+    const usable = members.filter((n) => typeof n.latencyMs === 'number' && n.latencyMs >= 0).length;
+    const countText = '共 ' + members.length + ' 个' + (tested.length ? ' · 可用 ' + usable + '/' + members.length : '');
+    const sub = subscriptions.find((s) => s.url === gid) || null;
+    html += '<div class="group-card"><div class="group-header" data-group="' + esc(gid) + '">'
+      + '<div class="group-title">' + esc(groupTitle(gid)) + ' <span class="group-count">' + esc(countText) + '</span></div>'
+      + '<div class="group-actions">'
+      + (sub ? '<button class="btn btn-small" data-gact="refresh" data-group="' + esc(gid) + '">刷新</button>' : '')
+      + ((sub && sub.autoUpdate === false) ? '<button class="btn btn-small" data-gact="reenable" data-group="' + esc(gid) + '">恢复自动更新</button>' : '')
+      + '<button class="btn btn-small" data-gact="rename" data-group="' + esc(gid) + '">改名</button>'
+      + '<button class="btn btn-small group-x" data-gact="delete" data-group="' + esc(gid) + '" title="删除整组">×</button>'
+      + '<span class="group-chevron">' + (collapsed ? '▸' : '▾') + '</span>'
+      + '</div></div>';
+    if (!collapsed) {
+      html += '<div class="group-body">';
+      let failedStarted = false;
+      for (const n of sortNodesForDisplay(members)) {
+        if (n.latencyMs === -2 && !failedStarted) { html += '<div class="unavailable-label">不可用</div>'; failedStarted = true; }
+        html += nodeRowHtml(n);
+      }
+      html += '</div>';
+    }
+    html += '</div>';
+  }
+  box.innerHTML = html;
+  box.querySelectorAll('.group-header').forEach((h) => {
+    h.addEventListener('click', () => { toggleGroupCollapse(h.getAttribute('data-group')); });
+  });
+  box.querySelectorAll('.group-actions button').forEach((b) => {
+    b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const gid = b.getAttribute('data-group');
+      const act = b.getAttribute('data-gact');
+      if (act === 'refresh') refreshSubscription(gid, false);
+      if (act === 'rename') renameGroup(gid);
+      if (act === 'delete') deleteGroup(gid);
+      if (act === 'reenable') reenableSubscription(gid);
+    });
+  });
+  box.querySelectorAll('.node-item').forEach((row) => {
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('button')) return;
+      currentNodeId = row.getAttribute('data-id');
+      renderAll();
+    });
+  });
+  box.querySelectorAll('button[data-act="more"]').forEach((b) => {
+    b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const n = nodes.find((x) => x.id === b.getAttribute('data-id'));
+      if (n) showNodeMore(n);
     });
   });
 }
 function renderAll() { renderStatus(); renderQuota(); renderNodes(); }
-async function saveNodes() { try { await window.maihe.nodesSave(nodes); } catch (_) { /* 忽略 */ } }
 
-// ---------- 测速 / 出口 IP ----------
+async function toggleGroupCollapse(gid) {
+  const i = uiState.collapsedGroups.indexOf(gid);
+  if (i >= 0) uiState.collapsedGroups.splice(i, 1);
+  else uiState.collapsedGroups.push(gid);
+  await saveUiState();
+  renderNodes();
+}
+
+// ---------- 更多 / 改名 / 删除 ----------
+function showNodeMore(node) {
+  const detail = esc(node.type.toUpperCase()) + ' · ' + esc(latencyText(node));
+  showModal(displayName(node), '<div class="modal-text">' + detail + '</div>');
+  addModalButton('设为当前', false, () => { currentNodeId = node.id; closeModal(); renderAll(); });
+  const testBtn = addModalButton('测速', false, async () => {
+    testBtn.disabled = true; testBtn.textContent = '测速中…';
+    await testLatency(node.id);
+    closeModal(); renderAll();
+  });
+  addModalButton('改名', false, async () => { closeModal(); await renameNode(node); });
+  addModalButton('删除', false, async () => { closeModal(); await deleteNode(node.id); });
+  addModalButton('关闭', true, () => { closeModal(); });
+}
+async function renameNode(node) {
+  const v = await showTextPrompt('节点改名', node.alias || '', '输入新名字，留空恢复原名');
+  if (v === null) return;
+  node.alias = v.trim();
+  await saveNodes(); renderAll();
+}
+async function renameGroup(groupId) {
+  const sub = subscriptions.find((s) => s.url === groupId) || null;
+  const current = sub ? (sub.customName || '') : (uiState.groupNames[groupId] || '');
+  const v = await showTextPrompt('组改名', current, '输入组名，留空恢复默认');
+  if (v === null) return;
+  const name = v.trim();
+  if (sub) { sub.customName = name; await saveSubscriptions(); }
+  else {
+    if (name) uiState.groupNames[groupId] = name;
+    else delete uiState.groupNames[groupId];
+    await saveUiState();
+  }
+  renderAll();
+}
+async function deleteNode(id) {
+  const n = nodes.find((x) => x.id === id);
+  if (!n) return;
+  if (!(await showConfirm('确定删除节点「' + displayName(n) + '」吗？'))) return;
+  if (vpnState.state === 'connected' && vpnState.node && vpnState.node.id === id) {
+    const res = await window.maihe.vpnDisconnect();
+    settleSession(res && res.sessionBytes);
+    vpnState = await window.maihe.vpnStatus();
+  }
+  nodes = nodes.filter((x) => x.id !== id);
+  if (currentNodeId === id) {
+    const first = firstNodeInDisplayOrder();
+    currentNodeId = first ? first.id : null;
+  }
+  await saveNodes(); renderAll();
+}
+async function deleteGroup(groupId) {
+  const members = nodes.filter((n) => n.groupId === groupId);
+  if (!members.length) return;
+  const sub = subscriptions.find((s) => s.url === groupId) || null;
+  const msg = '确定删除整组「' + groupTitle(groupId) + '」吗？共 ' + members.length + ' 个节点。' +
+    (sub ? '同时取消自动更新。' : '');
+  if (!(await showConfirm(msg))) return;
+  if (vpnState.state === 'connected' && vpnState.node && members.some((n) => n.id === vpnState.node.id)) {
+    const res = await window.maihe.vpnDisconnect();
+    settleSession(res && res.sessionBytes);
+    vpnState = await window.maihe.vpnStatus();
+  }
+  nodes = nodes.filter((n) => n.groupId !== groupId);
+  if (sub) subscriptions = subscriptions.filter((s) => s.url !== groupId);
+  delete uiState.groupNames[groupId];
+  uiState.collapsedGroups = uiState.collapsedGroups.filter((g) => g !== groupId);
+  if (currentNodeId && !nodes.find((n) => n.id === currentNodeId)) {
+    const first = firstNodeInDisplayOrder();
+    currentNodeId = first ? first.id : null;
+  }
+  await saveNodes(); await saveSubscriptions(); await saveUiState(); renderAll();
+}
+
+// ---------- 测速（主进程 TCP 直连探针） ----------
 async function testLatency(id) {
   const n = nodes.find((x) => x.id === id);
   if (!n) return;
-  // 测速时给个反馈：按钮变“测速中…”并禁用，测完在首页当前节点和节点列表都显示 ms。
-  // 原来没有反馈、结果只刷节点列表，首页上什么都不变，看起来像点了没反应。
   const btn = $('btnTestCurrent');
   if (btn) { btn.disabled = true; btn.textContent = '测速中…'; }
-  const t0 = performance.now();
   try {
-    // TCP 直连测的是“能不能连上服务器端口”，不是代理延迟；真正的代理延迟
-    // 以连接后测速为准。这里用 fetch 做一次可达性探测，失败只显示“不可达”。
-    await fetch('https://' + n.server + '/', { mode: 'no-cors', signal: AbortSignal.timeout(5000) }).catch(() => {});
-    n.latencyMs = Math.round(performance.now() - t0);
-  } catch (_) { n.latencyMs = null; }
+    const res = await window.maihe.nodeTest({ server: n.server, port: n.port });
+    n.latencyMs = (res && res.ok && typeof res.latencyMs === 'number') ? res.latencyMs : -2;
+  } catch (_) { n.latencyMs = -2; }
   finally { if (btn) { btn.disabled = false; btn.textContent = '测速'; } }
+  await saveNodes();
+  renderAll();
+}
+let testAllRunning = false;
+let testAllCancelRequested = false;
+async function runTestAllNodes(onProgress) {
+  // 返回 { cancelled }；取消时恢复测速前快照，本次结果不保存
+  const snapshot = new Map(nodes.map((n) => [n.id, n.latencyMs]));
+  testAllRunning = true;
+  let result = { cancelled: false };
+  const off = window.maihe.onNodeTestProgress((p) => {
+    const n = nodes.find((x) => x.id === p.id);
+    if (n) n.latencyMs = p.latencyMs;
+    if (onProgress) onProgress(p);
+    renderNodes();
+  });
+  try {
+    const res = await window.maihe.nodeTestAllStart(nodes.map((n) => ({ id: n.id, server: n.server, port: n.port })));
+    result = { cancelled: !!(res && res.cancelled) };
+    if (res && Array.isArray(res.results)) {
+      for (const r of res.results) {
+        const n = nodes.find((x) => x.id === r.id);
+        if (n) n.latencyMs = r.latencyMs;
+      }
+    }
+  } catch (_) { result = { cancelled: testAllCancelRequested }; }
+  finally {
+    if (off) off();
+    testAllRunning = false;
+  }
+  if (result.cancelled) {
+    for (const n of nodes) { if (snapshot.has(n.id)) n.latencyMs = snapshot.get(n.id); }
+  } else {
+    await saveNodes();
+  }
+  return result;
+}
+async function testAllFromToolbar() {
+  if (testAllRunning) {
+    // 测速中再点就是取消
+    testAllCancelRequested = true;
+    try { await window.maihe.nodeTestAllCancel(); } catch (_) { /* 忽略 */ }
+    return;
+  }
+  testAllCancelRequested = false;
+  const btn = $('btnTestAll');
+  if (!nodes.length) { await window.maihe.showMessage({ message: '还没有节点，请先添加节点。' }); return; }
+  await runTestAllNodes((p) => {
+    if (btn) btn.textContent = '测速中 ' + p.done + '/' + p.total;
+  });
+  if (btn) btn.textContent = '全部测速';
   renderAll();
 }
 async function autoSelect() {
   if (!nodes.length) { await window.maihe.showMessage({ message: '还没有节点，请先添加节点。' }); return; }
-  let best = null;
-  for (const n of nodes) {
-    const t0 = performance.now();
-    try { await fetch('https://' + n.server + '/', { mode: 'no-cors', signal: AbortSignal.timeout(5000) }).catch(() => {}); n.latencyMs = Math.round(performance.now() - t0); }
-    catch (_) { n.latencyMs = null; }
-    if (n.latencyMs != null && (!best || n.latencyMs < best.latencyMs)) best = n;
+  if (testAllRunning) return;
+  await runTestAllNodes(null);
+  renderAll();
+  const best = nodes.filter((n) => typeof n.latencyMs === 'number' && n.latencyMs >= 0)
+    .sort((a, b) => a.latencyMs - b.latencyMs)[0];
+  if (best) {
+    currentNodeId = best.id; renderAll();
+    await window.maihe.showMessage({ message: '已选最快节点：' + displayName(best) + '（' + best.latencyMs + ' ms）' });
+  } else {
+    await window.maihe.showMessage({ message: '没有可用的节点。' });
   }
-  if (best) { currentNodeId = best.id; renderAll(); await window.maihe.showMessage({ message: '已选最快节点：' + best.name + '（' + best.latencyMs + ' ms，可达性探测，仅供参考）' }); }
-  else await window.maihe.showMessage({ message: '所有节点都测不到可达性，请检查网络或节点地址。' });
 }
 async function checkIp() {
   $('ipLine').textContent = '出口 IP：检测中…';
@@ -309,6 +515,215 @@ async function checkIp() {
     $('ipLine').textContent = '出口 IP：' + ip + (loc ? '（' + loc + '）' : '') + (ipBefore ? ' · 连接前：' + ipBefore : '');
     if (!ipBefore) ipBefore = ip;
   } catch (_) { $('ipLine').textContent = '出口 IP：检测失败，请检查网络。'; }
+}
+
+// ---------- 订阅 ----------
+function upsertSubscription(url) {
+  let sub = subscriptions.find((s) => s.url === url);
+  if (!sub) {
+    sub = { url, host: subscriptionHost(url) || truncateUrl(url), customName: '', addedAt: Date.now(), lastRefreshedAt: 0, autoUpdate: true };
+    subscriptions.push(sub);
+  }
+  return sub;
+}
+function importSubscriptionNodes(url, imported) {
+  // 重复导入同一订阅：按“服务器+端口+UUID”去重替换；
+  // 显式保留旧节点的 id / alias / groupId / latencyMs，只更新其余字段
+  let added = 0, updated = 0;
+  for (const n of imported) {
+    const idx = nodes.findIndex((x) => x.server === n.server && x.port === n.port && x.uuid === n.uuid);
+    if (idx >= 0) {
+      const old = nodes[idx];
+      nodes[idx] = Object.assign({}, old, n, {
+        id: old.id, alias: old.alias || '', groupId: old.groupId,
+        latencyMs: (typeof old.latencyMs === 'number' ? old.latencyMs : -1), createdAt: old.createdAt,
+      });
+      updated += 1;
+    } else {
+      n.groupId = url;
+      n.alias = '';
+      n.latencyMs = -1;
+      nodes.push(n);
+      added += 1;
+    }
+  }
+  return { added, updated };
+}
+async function refreshSubscription(url, silent) {
+  const sub = subscriptions.find((s) => s.url === url);
+  if (!sub) return false;
+  try {
+    const fetched = await window.maihe.subscriptionFetch(url);
+    if (!fetched || !fetched.ok) {
+      if (!silent) await window.maihe.showMessage({ message: '订阅刷新失败：' + ((fetched && fetched.error) || '下载失败') });
+      return false;
+    }
+    const parsed = await window.maihe.nodeParseSubscription(fetched.text);
+    if (!parsed || !parsed.ok) {
+      if (!silent) await window.maihe.showMessage({ message: '订阅解析失败。' });
+      return false;
+    }
+    const res = importSubscriptionNodes(url, parsed.nodes || []);
+    sub.lastRefreshedAt = Date.now();
+    await saveSubscriptions(); await saveNodes(); renderAll();
+    if (!silent) await window.maihe.showMessage({ message: '刷新成功：新增 ' + res.added + ' 个，更新 ' + res.updated + ' 个。' });
+    return true;
+  } catch (e) {
+    if (!silent) await window.maihe.showMessage({ message: '订阅刷新失败：' + (e && e.message ? e.message : String(e)) });
+    return false;
+  }
+}
+async function refreshAllSubscriptions() {
+  if (!subscriptions.length) return;
+  let okCount = 0;
+  for (const sub of subscriptions.slice()) {
+    if (await refreshSubscription(sub.url, true)) okCount += 1;
+  }
+  renderAll();
+  await window.maihe.showMessage({ message: okCount === subscriptions.length ? '订阅全部刷新成功。' : '订阅刷新完成：' + okCount + '/' + subscriptions.length + ' 个成功。' });
+}
+async function autoUpdateSubscriptions() {
+  // 启动自动更新：autoUpdate 且 6 小时内没刷过才拉一次，失败静默
+  const now = Date.now();
+  for (const sub of subscriptions.slice()) {
+    if (sub.autoUpdate === false) continue;
+    if (sub.lastRefreshedAt && now - sub.lastRefreshedAt < 6 * 3600 * 1000) continue;
+    await refreshSubscription(sub.url, true);
+  }
+}
+async function cancelSubscription(url) {
+  const sub = subscriptions.find((s) => s.url === url);
+  if (!sub) return;
+  sub.autoUpdate = false;
+  await saveSubscriptions(); renderAll();
+}
+async function reenableSubscription(url) {
+  const sub = subscriptions.find((s) => s.url === url);
+  if (!sub) return;
+  sub.autoUpdate = true;
+  await saveSubscriptions(); renderAll();
+  await refreshSubscription(url, true);
+}
+
+// ---------- 导出（Clash / Quantumult X） ----------
+// 格式与安卓版 ConfigExporter.kt 保持一致，不自己发明格式。
+// 拦截规则：按 host 认麦禾免费节点——用户若把 3 个免费节点链接又粘贴导入了，
+// 导出时按 host 拦下，不导出去。3 个 host 已由用户从手机 App「更多」弹窗逐个确认。
+const MAIHE_FREE_HOSTS = ['maihe-free1.pages.dev', 'maihe-free2.pages.dev', 'maihe-free3.pages.dev'];
+function exportableNodes() {
+  return nodes.filter((n) => !MAIHE_FREE_HOSTS.includes(String(n.server || '').toLowerCase()));
+}
+function yamlQ(s) { return '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"'; }
+function clashWsLines(n) {
+  if (n.network !== 'ws') return '';
+  let out = '    network: ws\n    ws-opts:\n      path: ' + yamlQ(n.wsPath || '/') + '\n';
+  const host = n.wsHost || n.sni || '';
+  if (host) out += '      headers:\n        Host: ' + yamlQ(host) + '\n';
+  return out;
+}
+function toClashYaml(list) {
+  let out = '# 麦禾 VPN 导出（Clash）\nproxies:\n';
+  for (const n of list) {
+    const name = displayName(n);
+    const tls = n.security === 'tls';
+    out += '  - name: ' + yamlQ(name) + '\n';
+    if (n.type === 'vless') {
+      out += '    type: vless\n    server: ' + yamlQ(n.server) + '\n    port: ' + n.port + '\n    uuid: ' + yamlQ(n.uuid) + '\n    tls: ' + tls + '\n';
+      if (tls && n.sni) out += '    servername: ' + yamlQ(n.sni) + '\n';
+      out += clashWsLines(n);
+    } else if (n.type === 'vmess') {
+      out += '    type: vmess\n    server: ' + yamlQ(n.server) + '\n    port: ' + n.port + '\n    uuid: ' + yamlQ(n.uuid) + '\n    alterId: ' + (n.alterId || 0) + '\n    cipher: auto\n    tls: ' + tls + '\n';
+      if (tls && n.sni) out += '    servername: ' + yamlQ(n.sni) + '\n';
+      out += clashWsLines(n);
+    } else if (n.type === 'trojan') {
+      out += '    type: trojan\n    server: ' + yamlQ(n.server) + '\n    port: ' + n.port + '\n    password: ' + yamlQ(n.password || n.uuid) + '\n';
+      if (n.sni) out += '    sni: ' + yamlQ(n.sni) + '\n';
+    } else if (n.type === 'ss') {
+      out += '    type: ss\n    server: ' + yamlQ(n.server) + '\n    port: ' + n.port + '\n    cipher: ' + yamlQ(n.method || 'aes-256-gcm') + '\n    password: ' + yamlQ(n.password || n.uuid) + '\n';
+    }
+  }
+  out += 'proxy-groups:\n  - name: "PROXY"\n    type: select\n    proxies:\n';
+  for (const n of list) out += '      - ' + yamlQ(displayName(n)) + '\n';
+  out += 'rules:\n  - MATCH,PROXY\n';
+  return out;
+}
+function qxObfs(n) {
+  const tls = n.security === 'tls';
+  if (n.network === 'ws' && tls) return 'wss';
+  if (n.network === 'ws') return 'ws';
+  if (tls) return 'over-tls';
+  return '';
+}
+function qxWsSuffix(n) {
+  if (n.network !== 'ws') return '';
+  let out = '';
+  const host = n.wsHost || n.sni || '';
+  if (host) out += ', obfs-host=' + host;
+  out += ', obfs-uri=' + (n.wsPath || '/');
+  return out;
+}
+function toQuantumultX(list) {
+  let out = '# 麦禾 VPN 导出（Quantumult X）\n';
+  for (const n of list) {
+    const tag = displayName(n).replace(/,/g, ' ').replace(/\n/g, ' ').trim();
+    if (n.type === 'vless') {
+      out += 'vless=' + n.server + ':' + n.port + ', method=none, password=' + n.uuid;
+      const obfs = qxObfs(n);
+      if (obfs) out += ', obfs=' + obfs;
+      out += qxWsSuffix(n) + ', tag=' + tag + '\n';
+    } else if (n.type === 'vmess') {
+      out += 'vmess=' + n.server + ':' + n.port + ', method=auto, password=' + n.uuid;
+      const obfs = qxObfs(n);
+      if (obfs) out += ', obfs=' + obfs;
+      out += qxWsSuffix(n) + ', tag=' + tag + '\n';
+    } else if (n.type === 'trojan') {
+      out += 'trojan=' + n.server + ':' + n.port + ', password=' + (n.password || n.uuid) + ', over-tls=true';
+      if (n.sni) out += ', tls-host=' + n.sni;
+      out += ', tag=' + tag + '\n';
+    } else if (n.type === 'ss') {
+      out += 'shadowsocks=' + n.server + ':' + n.port + ', method=' + (n.method || 'aes-256-gcm') + ', password=' + (n.password || n.uuid) + ', tag=' + tag + '\n';
+    }
+  }
+  return out;
+}
+async function doExport(kind) {
+  const list = exportableNodes();
+  if (!list.length) { await window.maihe.showMessage({ message: '没有可导出的节点。' }); return; }
+  const isClash = kind === 'clash';
+  const content = isClash ? toClashYaml(list) : toQuantumultX(list);
+  const filename = isClash ? 'maihe-clash.yaml' : 'maihe-quantumultx.conf';
+  const res = await window.maihe.exportSave({ filename, content });
+  if (res && res.ok) await window.maihe.showMessage({ message: '已导出 ' + list.length + ' 个节点到：' + res.filePath });
+  else if (res && res.error) await window.maihe.showMessage({ message: '导出失败：' + res.error });
+  // 用户取消保存框：什么都不做
+}
+
+// ---------- ⋯ 菜单 ----------
+function toggleNodeMenu() {
+  const menu = $('nodeMenu');
+  if (!menu.hidden) { menu.hidden = true; return; }
+  let html = '';
+  html += '<button class="menu-item" data-menu="export-clash">导出 Clash 配置</button>';
+  html += '<button class="menu-item" data-menu="export-qx">导出 Quantumult X</button>';
+  if (subscriptions.length) {
+    html += '<div class="menu-sep"></div>';
+    for (const s of subscriptions) {
+      if (s.autoUpdate === false) html += '<button class="menu-item" data-menu="reenable" data-url="' + esc(s.url) + '">恢复自动更新 ' + esc(s.host || truncateUrl(s.url)) + '</button>';
+      else html += '<button class="menu-item" data-menu="cancel-sub" data-url="' + esc(s.url) + '">取消订阅 ' + esc(s.host || truncateUrl(s.url)) + '</button>';
+    }
+  }
+  menu.innerHTML = html;
+  menu.hidden = false;
+  menu.querySelectorAll('[data-menu]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      menu.hidden = true;
+      const act = b.getAttribute('data-menu');
+      if (act === 'export-clash') doExport('clash');
+      if (act === 'export-qx') doExport('qx');
+      if (act === 'cancel-sub') { await cancelSubscription(b.getAttribute('data-url')); }
+      if (act === 'reenable') { await reenableSubscription(b.getAttribute('data-url')); }
+    });
+  });
 }
 
 // ---------- 连接 / 断开 ----------
@@ -369,43 +784,62 @@ function bindEvents() {
     document.querySelector('[data-view="view-pro"]').classList.add('active');
     $('view-pro').classList.add('active');
   });
-  $('btnAddLink').addEventListener('click', () => {
-    const n = parseNodeLink($('linkInput').value);
+  // 节点页工具栏
+  $('btnTestAll').addEventListener('click', testAllFromToolbar);
+  $('btnRefreshSubs').addEventListener('click', refreshAllSubscriptions);
+  $('btnNodeMenu').addEventListener('click', (e) => { e.stopPropagation(); toggleNodeMenu(); });
+  document.addEventListener('click', (e) => {
+    const menu = $('nodeMenu');
+    if (menu && !menu.hidden && !e.target.closest('#nodeMenu') && !e.target.closest('#btnNodeMenu')) menu.hidden = true;
+  });
+  $('btnAddLink').addEventListener('click', async () => {
+    const res = await window.maihe.nodeParseLink($('linkInput').value);
+    const n = res && res.ok ? res.node : null;
     if (!n) { window.maihe.showMessage({ message: '解析失败：请粘贴完整的 vless:// / vmess:// / trojan:// / ss:// 链接。' }); return; }
-    nodes.push(n); currentNodeId = n.id; $('linkInput').value = ''; saveNodes(); renderAll();
+    n.groupId = 'manual-' + Date.now();
+    n.alias = '';
+    n.latencyMs = -1;
+    nodes.push(n); currentNodeId = n.id; $('linkInput').value = ''; await saveNodes(); renderAll();
   });
   $('btnImportSub').addEventListener('click', async () => {
     const url = $('subInput').value.trim();
     let text = $('subText').value.trim();
     if (url) {
-      try {
-        const r = await fetch(url, { signal: AbortSignal.timeout(15000) });
-        text = await r.text();
-      } catch (e) {
-        window.maihe.showMessage({ message: '订阅下载失败：' + (e && e.message ? e.message : String(e)) + '。请检查订阅地址，或直接粘贴订阅内容。' });
+      const fetched = await window.maihe.subscriptionFetch(url);
+      if (!fetched || !fetched.ok) {
+        window.maihe.showMessage({ message: '订阅下载失败：' + ((fetched && fetched.error) || '下载失败') + '。请检查订阅地址，或直接粘贴订阅内容。' });
         return;
       }
+      text = fetched.text;
     }
-    const imported = parseSubscriptionText(text);
+    const parsed = await window.maihe.nodeParseSubscription(text);
+    const imported = (parsed && parsed.ok && parsed.nodes) || [];
     if (!imported.length) { window.maihe.showMessage({ message: '订阅里没有解析到节点，请检查订阅地址或内容。' }); return; }
-    // 重复导入同一订阅：按“服务器+端口+UUID”去重替换，不无限叠加
-    for (const n of imported) {
-      const idx = nodes.findIndex((x) => x.server === n.server && x.port === n.port && x.uuid === n.uuid);
-      if (idx >= 0) nodes[idx] = Object.assign({}, nodes[idx], n, { id: nodes[idx].id });
-      else nodes.push(n);
+    if (url) {
+      const sub = upsertSubscription(url);
+      const res = importSubscriptionNodes(url, imported);
+      sub.lastRefreshedAt = Date.now();
+      await saveSubscriptions();
+      currentNodeId = nodes.length ? nodes[nodes.length - 1].id : currentNodeId;
+      $('subInput').value = ''; $('subText').value = ''; await saveNodes(); renderAll();
+      window.maihe.showMessage({ message: '导入成功：新增 ' + res.added + ' 个，更新 ' + res.updated + ' 个。' });
+    } else {
+      const batch = 'manual-' + Date.now();
+      for (const n of imported) { n.groupId = batch; n.alias = ''; n.latencyMs = -1; nodes.push(n); }
+      currentNodeId = nodes.length ? nodes[nodes.length - 1].id : currentNodeId;
+      $('subInput').value = ''; $('subText').value = ''; await saveNodes(); renderAll();
+      window.maihe.showMessage({ message: '导入成功：' + imported.length + ' 个节点。' });
     }
-    currentNodeId = nodes.length ? nodes[nodes.length - 1].id : currentNodeId;
-    $('subInput').value = ''; $('subText').value = ''; saveNodes(); renderAll();
-    window.maihe.showMessage({ message: '导入成功：' + imported.length + ' 个节点。' });
   });
-  $('btnAddManual').addEventListener('click', () => {
+  $('btnAddManual').addEventListener('click', async () => {
     const server = $('mServer').value.trim() || DEFAULT_SERVER;
     const uuid = $('mUuid').value.trim();
     if (!uuid) { window.maihe.showMessage({ message: '请填写 UUID：去 cs334-site 的 /admin 后台复制你的 UUID。' }); return; }
     const n = baseNode($('mType').value, $('mName').value.trim() || server);
     n.server = server; n.port = parseInt($('mPort').value, 10) || 443; n.uuid = uuid;
     n.password = uuid; n.wsPath = $('mPath').value.trim() || '/'; n.wsHost = $('mHost').value.trim() || server; n.sni = n.wsHost;
-    nodes.push(n); currentNodeId = n.id; $('mUuid').value = ''; saveNodes(); renderAll();
+    n.groupId = 'manual-' + Date.now(); n.alias = ''; n.latencyMs = -1;
+    nodes.push(n); currentNodeId = n.id; $('mUuid').value = ''; await saveNodes(); renderAll();
   });
   $('btnEnableProPlaceholder').addEventListener('click', () => {
     quota = normalizeQuota(quota); quota.pro = true; saveQuota(); renderQuota();
@@ -422,11 +856,24 @@ function bindEvents() {
 // ---------- 启动 ----------
 async function init() {
   try { nodes = (await window.maihe.nodesLoad()) || []; } catch (_) { nodes = []; }
+  try { subscriptions = (await window.maihe.subscriptionsLoad()) || []; } catch (_) { subscriptions = []; }
+  try { uiState = normalizeUiState(await window.maihe.uiStateLoad()); } catch (_) { uiState = normalizeUiState(null); }
   try { quota = normalizeQuota(await window.maihe.quotaLoad()); } catch (_) { quota = normalizeQuota(null); }
+  // 一次性迁移：旧 nodes.json 没有 groupId / alias / latencyMs 字段。
+  // 旧节点全进“手动导入（旧数据）”组；bug 时代的旧延迟值一律视为未测（重置为 -1）。
+  let migrated = false;
+  for (const n of nodes) {
+    if (!n.groupId) { n.groupId = 'manual-legacy'; migrated = true; }
+    if (typeof n.alias !== 'string') { n.alias = ''; migrated = true; }
+    if (typeof n.latencyMs !== 'number' || n.latencyMs >= 0) { n.latencyMs = -1; migrated = true; }
+  }
+  if (migrated) await saveNodes();
   if (nodes.length) currentNodeId = nodes[0].id;
   try { vpnState = await window.maihe.vpnStatus(); } catch (_) { /* 保持默认 */ }
   bindEvents();
   renderAll();
+  // 启动自动更新订阅：autoUpdate 且 6 小时内没刷过才拉一次，失败静默
+  autoUpdateSubscriptions().catch(() => {});
   timer = setInterval(async () => {
     if (vpnState.state === 'connected') {
       try { vpnState = await window.maihe.vpnStatus(); renderStatus(); } catch (_) { /* 忽略 */ }

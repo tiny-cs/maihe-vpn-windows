@@ -82,6 +82,12 @@
     <section id="view-nodes" class="view">
       <div class="card">
         <div class="card-title">节点列表</div>
+        <div class="toolbar">
+          <button id="btnTestAll" class="btn btn-secondary">全部测速</button>
+          <button id="btnRefreshSubs" class="btn btn-secondary">刷新订阅</button>
+          <button id="btnNodeMenu" class="btn btn-secondary">⋯</button>
+          <div id="nodeMenu" class="menu" hidden></div>
+        </div>
         <div id="nodeList" class="node-list"><div class="empty">还没有节点。先粘贴你的 VLESS 链接，或导入订阅。</div></div>
       </div>
       <div class="card">
@@ -162,6 +168,13 @@
     <button class="tab" data-view="view-pro">Pro</button>
     <button class="tab" data-view="view-about">关于</button>
   </nav>
+</div>
+<div id="modalOverlay" class="modal-overlay" hidden>
+  <div class="modal">
+    <div id="modalTitle" class="modal-title"></div>
+    <div id="modalBody" class="modal-body"></div>
+    <div id="modalButtons" class="row"></div>
+  </div>
 </div>
 <script src="app.js"></script>
 </body>
