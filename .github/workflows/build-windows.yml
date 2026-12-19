@@ -72,4 +72,22 @@ jobs:
           files: |
             dist/*.exe
             dist/latest.yml
+            dist/*.blockmap
           fail_on_unmatched_files: true
+
+      # 更新源迁到 R2（2026-12-19）：GitHub 在国内下载太慢。
+      # App 的 publish 已改 generic 指向 R2 的 maihe-vpn-windows/ 目录；
+      # GitHub Release 继续发作备份和旧版过渡。blockmap 一起传，
+      # electron-updater 差分下载只下变化部分，不用整包 120MB。
+      - name: Upload installer and update feed to R2
+        shell: pwsh
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+        run: |
+          $endpoint = "https://$env:R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+          aws s3 cp dist/ "s3://maihe-vpn-builds/maihe-vpn-windows/" --recursive --exclude "*" --include "*.exe" --include "latest.yml" --include "*.blockmap" --endpoint-url $endpoint
+          if ($LASTEXITCODE -ne 0) { throw "R2 upload failed" }
+          aws s3 ls "s3://maihe-vpn-builds/maihe-vpn-windows/" --endpoint-url $endpoint
