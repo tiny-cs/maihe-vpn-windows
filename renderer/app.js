@@ -737,9 +737,10 @@ async function toggleConnect() {
   }
   const node = nodes.find((n) => n.id === currentNodeId) || nodes[0];
   if (!node) { await window.maihe.showMessage({ message: '还没有节点。请先粘贴你的 VLESS 链接，或去 cs334-site 的 /admin 后台复制 UUID 手动添加。' }); return; }
-  if (!ipBefore) { try { const r = await fetch('https://www.cloudflare.com/cdn-cgi/trace'); const t = await r.text(); ipBefore = (t.match(/ip=([^\n]+)/) || [])[1] || ''; } catch (_) { /* 忽略 */ } }
+  // 先显示“连接中”再查连接前 IP：查 IP 没超时时界面会假死、看起来点了没反应。
   vpnState = { state: 'connecting', node, error: '', sessionBytes: { up: 0, down: 0 }, speed: { upBps: 0, downBps: 0 }, connectedMs: 0 };
   renderAll();
+  if (!ipBefore) { try { const r = await fetch('https://www.cloudflare.com/cdn-cgi/trace', { signal: AbortSignal.timeout(5000) }); const t = await r.text(); ipBefore = (t.match(/ip=([^\n]+)/) || [])[1] || ''; } catch (_) { /* 忽略 */ } }
   const res = await window.maihe.vpnConnect(node);
   vpnState = await window.maihe.vpnStatus();
   if (!res.ok) vpnState.error = res.error || vpnState.error;

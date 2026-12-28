@@ -1,5 +1,8 @@
 /* 麦禾 VPN — Windows 版样式：ShieldFlow 风格，绿盾 + 深色，大按钮，桌面 420px 居中 */
 * { box-sizing: border-box; }
+/* hidden 必须真正隐藏：.modal-overlay 的 display:flex 会顶掉浏览器默认的 [hidden] 规则，
+   不加这条，空弹窗会一直盖住整页、拦住所有点击（v0.1.33 实测）。 */
+[hidden] { display: none !important; }
 body { margin: 0; font-family: "Microsoft YaHei", "Segoe UI", system-ui, sans-serif; background: #0b1220; color: #e5e7eb; }
 #app { max-width: 460px; margin: 0 auto; min-height: 100vh; display: flex; flex-direction: column; background: #0b1220; }
 .topbar { display: flex; justify-content: space-between; align-items: center; padding: 14px 16px; border-bottom: 1px solid #1f2937; }
